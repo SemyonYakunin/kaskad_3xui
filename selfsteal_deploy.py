@@ -2,17 +2,22 @@
 # -*- coding: utf-8 -*-
 """
 selfsteal_deploy.py — развёртывание схемы Self-Steal «с нуля» на двух серверах.
-Версия: 1.0.0
 
-Запускается на вашем Mac/Linux (не на сервере):
+Где запускать:
+  • на вашем Mac/Linux — к обоим серверам скрипт подключится по SSH;
+  • на отдельном VPS с Ubuntu — то же самое (рекомендуется внутри tmux/screen);
+  • прямо на сервере 1 или сервере 2 (от root) — этот сервер настраивается локально,
+    ко второму скрипт подключается по SSH.
     python3 selfsteal_deploy.py
 
 Сервер 1 — входной (relay): на его IP указывает домен, он пробрасывает 80/443 на сервер 2.
-Сервер 2 — основной: Nginx + сертификат, 3x-ui (Xray), выход в интернет.
+Сервер 2 — основной: Nginx + сертификат, 3x-ui (Xray), выход в интернет, часовой пояс UTC.
+Если сервер 1 в РФ — российские сайты, сервисы и банки (в т.ч. не в зоне .ru) и geoip:ru
+уходят в интернет с IP сервера 1, остальной трафик — с сервера 2.
 
 Профили для каждого пользователя: Reality, XHTTP, WARP, Hysteria2 — одной подпиской.
 Лог (без паролей): ~/selfsteal-setup.log. Данные доступа: ~/selfsteal-credentials-<домен>.txt (права 600).
-Ключ --force отключает проверку «сервер чистый».
+Ключи: --force (не проверять, что сервер 2 чистый), --ru-routing auto|on|off.
 """
 import os
 import sys
@@ -29,17 +34,28 @@ def _bootstrap():
         return
     except ImportError:
         pass
-    if os.environ.get("SELFSTEAL_BOOTSTRAPPED"):
-        sys.exit("Не удалось подключить paramiko. Выполните: python3 -m pip install paramiko")
+    import shutil as _sh
     import subprocess
-    import venv
-    print("Первый запуск: ставлю библиотеку paramiko в отдельное окружение ...")
-    if not os.path.isdir(VENV_DIR):
-        venv.create(VENV_DIR, with_pip=True)
-    py = os.path.join(VENV_DIR, "bin", "python")
-    if subprocess.run([py, "-m", "pip", "install", "--quiet", "paramiko"]).returncode != 0:
-        sys.exit("pip не смог установить paramiko (проверьте интернет).")
-    os.execve(py, [py] + sys.argv, dict(os.environ, SELFSTEAL_BOOTSTRAPPED="1"))
+    stage = os.environ.get("SELFSTEAL_BOOTSTRAPPED", "")
+    if stage == "" and sys.platform.startswith("linux") and os.geteuid() == 0 and _sh.which("apt-get"):
+        print("Ставлю python3-paramiko через apt ...")
+        subprocess.run("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-paramiko", shell=True)
+        os.execve(sys.executable, [sys.executable] + sys.argv, dict(os.environ, SELFSTEAL_BOOTSTRAPPED="apt"))
+    if stage in ("", "apt"):
+        import venv
+        print("Ставлю paramiko в отдельное окружение ...")
+        py = os.path.join(VENV_DIR, "bin", "python")
+        try:
+            if not os.path.exists(py):
+                _sh.rmtree(VENV_DIR, ignore_errors=True)
+                venv.create(VENV_DIR, with_pip=True)
+        except Exception as e:
+            sys.exit(f"Не удалось создать окружение Python ({e}). На Ubuntu/Debian выполните: "
+                     "apt install -y python3-venv python3-pip")
+        if subprocess.run([py, "-m", "pip", "install", "--quiet", "paramiko"]).returncode != 0:
+            sys.exit("pip не смог установить paramiko (проверьте интернет).")
+        os.execve(py, [py] + sys.argv, dict(os.environ, SELFSTEAL_BOOTSTRAPPED="venv"))
+    sys.exit("Не удалось подключить paramiko. Выполните: python3 -m pip install paramiko")
 
 
 _bootstrap()
@@ -48,6 +64,7 @@ import argparse  # noqa: E402
 import base64  # noqa: E402
 import getpass  # noqa: E402
 import json  # noqa: E402
+import pty  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import select  # noqa: E402
@@ -72,6 +89,24 @@ IPV4 = r"(?:\d{1,3}\.){3}\d{1,3}"
 ALNUM = string.ascii_letters + string.digits
 SECRETS = set()
 RESULT_MARK = "@@RESULT@@"
+SS_METHOD = "2022-blake3-aes-128-gcm"
+# Российские сервисы, которые идут через сервер 1. Зоны .ru/.su/.рф/.moscow/.москва покрываются целиком,
+# ниже — крупные сервисы и банки на других доменах. Список можно свободно дополнять.
+RU_DOMAINS = [
+    "domain:ru", "domain:su", "domain:xn--p1ai", "domain:moscow", "domain:xn--80adxhks",
+    # Яндекс
+    "domain:yandex.com", "domain:yandex.net", "domain:yandex.by", "domain:yandex.kz", "domain:yandex.uz",
+    "domain:yastatic.net", "domain:yandexcloud.net", "domain:yadi.sk",
+    # VK и Одноклассники
+    "domain:vk.com", "domain:vk.me", "domain:vk.cc", "domain:vk-cdn.net", "domain:vkuser.net",
+    "domain:vkuseraudio.net", "domain:userapi.com", "domain:mycdn.me",
+    # банки и платежи
+    "domain:sberbank.com", "domain:qiwi.com", "domain:wmtransfer.com",
+    # маркетплейсы, карты, видео
+    "domain:wbstatic.net", "domain:avito.st", "domain:2gis.com",
+    "domain:okko.tv", "domain:more.tv", "domain:premier.one", "domain:smotreshka.tv",
+]
+RU_GEOSITE_CANDIDATES = ("category-ru", "category-gov-ru", "ru-available-only-inside")
 
 # ───────────────────────── скрипты, которые выполняются на серверах ─────────────────────────
 
@@ -115,6 +150,8 @@ for o in args["ops"]:
         st, body = req("GET", "/panel/api/inbounds/list")
     elif o["op"] == "add":
         st, body = req("POST", "/panel/api/inbounds/add", json.dumps(o["payload"]).encode(), "application/json")
+    elif o["op"] == "del":
+        st, body = req("POST", "/panel/api/inbounds/del/%d" % o["id"])
     else:
         continue
     results.append(jl(st, body))
@@ -138,21 +175,32 @@ def apply(args, db):
     for k, v in (args.get("set") or {}).items():
         setv(k, v)
     res = {"ok": True}
-    w = args.get("warp")
-    if w:
+    t = args.get("template")
+    if t:
         row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
         if not row:
             res = {"ok": False, "error": "в базе нет xrayTemplateConfig"}
         else:
-            t = json.loads(row[0])
-            tag = w["outbound"]["tag"]
-            outs = [o for o in t.get("outbounds", []) if o.get("tag") != tag]
-            outs.append(w["outbound"])
-            t["outbounds"] = outs
-            rules = t.setdefault("routing", {}).setdefault("rules", [])
-            rules[:] = [r for r in rules if r.get("outboundTag") != tag]
-            rules.insert(0, {"type": "field", "inboundTag": [w["inbound_tag"]], "outboundTag": tag})
-            setv("xrayTemplateConfig", json.dumps(t, indent=2))
+            tpl = json.loads(row[0])
+            routing = tpl.setdefault("routing", {})
+            rules = routing.setdefault("rules", [])
+            tags = set(t.get("managed_tags") or [])
+            for ob in t.get("outbounds") or []:
+                tags.add(ob["tag"])
+            tpl["outbounds"] = [o for o in tpl.get("outbounds", []) if o.get("tag") not in tags]
+            tpl["outbounds"] += t.get("outbounds") or []
+            rules[:] = [r for r in rules if r.get("outboundTag") not in tags]
+            for r in reversed(t.get("front") or []):
+                rules.insert(0, r)
+            rules.extend(t.get("back") or [])
+            if t.get("domain_strategy"):
+                routing["domainStrategy"] = t["domain_strategy"]
+            tag = t.get("strip_geosite")
+            if tag:
+                for r in rules:
+                    if r.get("outboundTag") == tag and r.get("domain"):
+                        r["domain"] = [d for d in r["domain"] if not d.startswith(("geosite:", "ext:"))]
+            setv("xrayTemplateConfig", json.dumps(tpl, indent=2))
     con.commit()
     con.close()
     return res
@@ -454,6 +502,23 @@ def analyze_links(links, domain):
     return summary, problems
 
 
+def relay_proxy_config(port, key):
+    return json.dumps({"log": {"loglevel": "warning"},
+                       "inbounds": [{"listen": "0.0.0.0", "port": port, "protocol": "shadowsocks",
+                                     "settings": {"method": SS_METHOD, "password": key, "network": "tcp,udp"}}],
+                       "outbounds": [{"protocol": "freedom", "tag": "direct"}]}, indent=2)
+
+
+def ru_outbound(ip, port, key, flat=False):
+    srv = {"address": ip, "port": port, "method": SS_METHOD, "password": key}
+    return {"tag": "ru-relay", "protocol": "shadowsocks", "settings": srv if flat else {"servers": [srv]}}
+
+
+def ru_rules(geo):
+    return [{"type": "field", "domain": list(RU_DOMAINS) + list(geo), "outboundTag": "ru-relay"},
+            {"type": "field", "ip": ["geoip:ru"], "outboundTag": "ru-relay"}]
+
+
 def read_paste():
     """Читает вставленный текст без лимита длины строки терминала; конец — пауза после вставки."""
     if not sys.stdin.isatty():
@@ -494,6 +559,7 @@ class Server:
         self.label, self.user, self.host, self.port, self.password = label, user, host, port, password
         self.cli = None
         self.ip = ""
+        self.local = False
         SECRETS.add(password)
 
     def connect(self, wait=0):
@@ -639,6 +705,102 @@ class Server:
         return res
 
 
+class LocalServer(Server):
+    """Сервер, на котором запущен сам скрипт: команды выполняются локально."""
+
+    def __init__(self, label):
+        super().__init__(label, "root", "", 22, "")
+        self.local = True
+
+    def connect(self, wait=0):
+        return
+
+    def close(self):
+        return
+
+    def run(self, cmd, check=True, show=True, timeout=3600, log_output=True):
+        log(f"$ [{self.label}] {cmd}")
+        p = subprocess.Popen(["bash", "-lc", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL)
+        fd = p.stdout.fileno()
+        out, pending, t0 = [], "", time.time()
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if r:
+                data = os.read(fd, 32768)
+                if not data:
+                    break
+                pending += data.decode("utf-8", "replace")
+                pending = pending.replace("\r\n", "\n").replace("\r", "\n")
+                *lines, pending = pending.split("\n")
+                for ln in lines:
+                    self._emit(ln, show, log_output, out)
+            if time.time() - t0 > timeout:
+                p.kill()
+                raise CmdError(124, "\n".join(out), cmd)
+        for ln in pending.replace("\r", "\n").split("\n"):
+            self._emit(ln, show, log_output, out)
+        rc = p.wait()
+        text = "\n".join(out)
+        if check and rc != 0:
+            raise CmdError(rc, text, cmd)
+        return rc, text
+
+    def run_interactive(self, cmd, rules, timeout=900, idle=6):
+        log(f"$ [{self.label}] (interactive) {cmd}")
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["COLUMNS"] = "200"
+            os.execvp("bash", ["bash", "-lc", cmd])
+        text, recent, last, t0 = "", "", time.time(), time.time()
+        while True:
+            got = False
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    data = os.read(fd, 8192)
+                except OSError:
+                    data = b""
+                if not data:
+                    break
+                d = data.decode("utf-8", "replace")
+                got = True
+                text += d
+                recent += d
+                for ln in strip_ansi(d.replace("\r", "\n")).split("\n"):
+                    if ln.strip():
+                        print(f"{C['d']}    │ {ln.rstrip()[:118]}{C['0']}")
+                        log("  " + ln.rstrip())
+            if got:
+                last = time.time()
+            clean = strip_ansi(recent)
+            answered = False
+            for pat, ans in rules:
+                if re.search(pat, clean, re.I | re.S):
+                    os.write(fd, (ans + "\n").encode())
+                    log(f"  >> ответ установщику: {ans}")
+                    recent, answered, last = "", True, time.time()
+                    break
+            if not answered and not got and time.time() - last > idle and clean.strip():
+                if clean.rstrip().endswith((":", "?", "]", ">")):
+                    os.write(fd, b"\n")
+                    log("  >> неизвестный вопрос, отправлен Enter (значение по умолчанию)")
+                    recent, last = "", time.time()
+            if time.time() - t0 > timeout:
+                os.kill(pid, 9)
+                raise CmdError(124, strip_ansi(text), cmd)
+        _, status = os.waitpid(pid, 0)
+        rc = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+        return rc, strip_ansi(text)
+
+    def put(self, path, content, mode=0o644):
+        data = content.encode() if isinstance(content, str) else content
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(path, mode)
+
+
 def wait_for(fn, timeout=60, interval=3):
     end = time.time() + timeout
     while True:
@@ -653,8 +815,14 @@ def wait_for(fn, timeout=60, interval=3):
 # ───────────────────────── основной сценарий ─────────────────────────
 
 class Deploy:
-    def __init__(self, force=False):
+    def __init__(self, force=False, ru="auto"):
         self.force = force
+        self.args_ru = ru
+        self.ru_on = False
+        self.ru_ob = None
+        self.ru_port = 0
+        self.ru_geo = []
+        self.reboot_local = False
         self.domain = self.email = self.entry_ip = ""
         self.relay = self.main = None
         self.flag = ""
@@ -676,6 +844,9 @@ class Deploy:
         say("Нужны чистые серверы Ubuntu 22.04/24.04 или Debian 12 и root-доступ по паролю.\n")
         if not sys.stdin.isatty():
             die("Запустите скрипт в обычном терминале (нужен ввод с клавиатуры).")
+        if os.environ.get("SSH_CONNECTION") and not (os.environ.get("TMUX") or os.environ.get("STY")):
+            warn("Вы подключены по SSH без tmux/screen: при обрыве связи установка прервётся. "
+                 "Лучше запустить `tmux` и повторить запуск.")
         self.domain = ask("Домен (например, example.com)", check=lambda v: re.fullmatch(
             r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", v.lower()) is not None).lower()
         self.entry_ip = ask("IPv4-адрес сервера 1 (входного)", check=lambda v: re.fullmatch(IPV4, v) is not None)
@@ -738,13 +909,43 @@ class Deploy:
             ok(f"Подключено: {user}@{host} ({osr})")
             return srv
 
+    def public_ip(self):
+        for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+            r = subprocess.run(["curl", "-4", "-fsS", "--max-time", "8", url], capture_output=True, text=True)
+            if re.fullmatch(IPV4, r.stdout.strip()):
+                return r.stdout.strip()
+        return ask("Не удалось определить внешний IPv4 этого сервера. Введите его",
+                   check=lambda v: re.fullmatch(IPV4, v) is not None)
+
+    def make_local(self, label):
+        if os.geteuid() != 0:
+            die("Запуск прямо на сервере требует root: выполните скрипт от root (sudo -i).")
+        srv = LocalServer(label)
+        srv.ip = srv.host = self.public_ip()
+        osr = srv.sh(". /etc/os-release; echo $ID $VERSION_ID")
+        if osr not in ("ubuntu 22.04", "ubuntu 24.04", "debian 12"):
+            warn(f"ОС «{osr}» не проверялась. Рекомендуются Ubuntu 22.04/24.04 или Debian 12.")
+            if not confirm("Продолжить всё равно?", False):
+                sys.exit(0)
+        ok(f"Этот сервер ({srv.ip}, {osr}) настраивается локально как «{label}»")
+        return srv
+
     def connect(self):
         step(2, "Подключение к серверам")
-        self.relay = self.ask_server(1, "сервер 1 — входной")
+        local_n = 0
+        if sys.platform.startswith("linux") and os.geteuid() == 0:
+            say("Скрипт запущен на Linux от root. Где он выполняется?")
+            say("  1) на отдельной машине или VPS — к обоим серверам подключимся по SSH")
+            say("  2) прямо на сервере 1 (входном) — он настраивается локально")
+            say("  3) прямо на сервере 2 (основном) — он настраивается локально")
+            local_n = {"1": 0, "2": 1, "3": 2}[ask("Ваш выбор", "1", lambda v: v in ("1", "2", "3"))]
+        self.relay = (self.make_local("сервер 1 — входной") if local_n == 1
+                      else self.ask_server(1, "сервер 1 — входной"))
         if self.relay.ip != self.entry_ip:
             die(f"IP сервера 1 ({self.relay.ip}) не совпадает с A-записью ({self.entry_ip}). "
                 "Запустите скрипт заново и укажите правильный IP.")
-        self.main = self.ask_server(2, "сервер 2 — основной")
+        self.main = (self.make_local("сервер 2 — основной") if local_n == 2
+                     else self.ask_server(2, "сервер 2 — основной"))
         if self.main.ip == self.relay.ip:
             die("Серверы 1 и 2 должны быть разными машинами.")
         clean = self.main.run("test -e /usr/local/x-ui -o -e /etc/nginx/conf.d/site.conf",
@@ -766,18 +967,24 @@ class Deploy:
             ok("Обновление завершено, перезагрузка не нужна.")
             return
         warn("Нужна перезагрузка серверов (обновилось ядро или системные библиотеки).")
+        remote = [s for s in need if not s.local]
+        if len(remote) != len(need):
+            self.reboot_local = True
+            warn("Сервер, на котором запущен скрипт, перезагрузите вручную после завершения установки (команда reboot).")
+        if not remote:
+            return
         say("Нужно перезагрузить сервера сейчас, подождать пару минут и подключиться к ним снова.")
         if not confirm("Перезагрузить сейчас? Скрипт сам подключится заново", True):
             warn("Перезагрузка пропущена, продолжаем без неё.")
             return
-        for s in (self.relay, self.main):
+        for s in remote:
             s.run("nohup bash -c 'sleep 2; systemctl reboot' >/dev/null 2>&1 &", check=False, show=False)
         time.sleep(3)
-        for s in (self.relay, self.main):
+        for s in remote:
             s.close()
         say("Серверы перезагружаются. Подождите пару минут, подключаюсь снова автоматически...")
         time.sleep(45)
-        for s in (self.relay, self.main):
+        for s in remote:
             try:
                 s.connect(wait=600)
             except Exception as e:
@@ -801,6 +1008,8 @@ class Deploy:
         self.base_server(self.main, "nginx certbot ufw fail2ban python3-systemd curl ca-certificates "
                                     "python3 wireguard-tools openssl")
         self.main.run("systemctl stop nginx; rm -f /etc/nginx/sites-enabled/default", check=False, show=False)
+        self.main.run("timedatectl set-timezone UTC; timedatectl set-ntp true || true", check=False, show=False)
+        ok("Сервер 2: часовой пояс UTC, синхронизация времени включена")
 
     # ── 5. relay ──
     def relay_forward(self):
@@ -918,9 +1127,111 @@ class Deploy:
         warn("СОХРАНИТЕ логин, пароль и команду туннеля: без них вы не попадёте в панель.")
         input("Нажмите Enter, когда сохранили... ")
 
-    # ── 8. пользователи ──
+    # ── 8. российский трафик через сервер 1 ──
+    def country_of(self, ip):
+        for url in (f"https://ipinfo.io/{ip}/country", f"https://ipapi.co/{ip}/country/"):
+            code = self.main.sh(f"curl -fsS --max-time 8 {url}").strip().upper()
+            if re.fullmatch(r"[A-Z]{2}", code):
+                return code
+        return ""
+
+    def xray_bin(self):
+        return self.main.sh("ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -1")
+
+    def xray_probe(self, outbound, url, port=10891):
+        """Поднимает временный Xray на сервере 2 с одним исходящим и делает через него запрос."""
+        binp = self.xray_bin()
+        if not binp:
+            return False, "не найден бинарник xray"
+        cfg = {"log": {"loglevel": "warning"},
+               "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                             "settings": {"auth": "noauth", "udp": False}}],
+               "outbounds": [outbound]}
+        base = "/tmp/.ss_probe_" + rand_hex(6)
+        self.main.put(base + ".json", json.dumps(cfg), 0o600)
+        cmd = (f"{binp} run -c {base}.json >{base}.log 2>&1 & pid=$!; sleep 3; "
+               f"curl -sS --max-time 25 --socks5-hostname 127.0.0.1:{port} {url}; rc=$?; "
+               f"kill $pid 2>/dev/null; sleep 1; tail -n 3 {base}.log; rm -f {base}.json {base}.log; exit $rc")
+        rc, out = self.main.run(cmd, check=False, show=False, log_output=False)
+        return rc == 0, out
+
+    def ru_geosites(self):
+        out = self.main.sh(
+            "cd /usr/local/x-ui/bin 2>/dev/null && for f in geosite.dat geosite_RU.dat; do "
+            "[ -f \"$f\" ] || continue; for t in " + " ".join(RU_GEOSITE_CANDIDATES) + "; do "
+            "grep -aqi -- \"$t\" \"$f\" && echo \"$f $t\"; done; done")
+        res = []
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) == 2:
+                entry = f"geosite:{parts[1]}" if parts[0] == "geosite.dat" else f"ext:{parts[0]}:{parts[1]}"
+                if entry not in res:
+                    res.append(entry)
+        return res
+
+    def ru_routing(self):
+        self.ru_on = False
+        if self.args_ru == "off":
+            return
+        step(8, "Российский трафик через сервер 1")
+        code = self.country_of(self.relay.ip)
+        if self.args_ru == "auto" and code and code != "RU":
+            ok(f"Сервер 1 находится в стране {code}: российская маршрутизация не нужна")
+            return
+        if code == "RU":
+            say("Сервер 1 определён как российский (RU).")
+        else:
+            warn("Страну сервера 1 определить не удалось." if not code else f"Сервер 1 в стране {code}.")
+        say("Российские сайты, сервисы и банки (в том числе не в зоне .ru) и адреса geoip:ru пойдут в интернет "
+            "с IP сервера 1, всё остальное — с сервера 2.")
+        if not confirm("Включить такую маршрутизацию?", code == "RU" or self.args_ru == "on"):
+            return
+        r, m = self.relay, self.main
+        try:
+            r.run('bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install',
+                  timeout=900)
+        except CmdError as e:
+            warn("Не удалось установить Xray на сервер 1: " + e.out[-300:] + " — маршрутизация РФ отключена.")
+            return
+        port = secrets.randbelow(30000) + 30000
+        while r.listening("tcp", port) or r.listening("udp", port):
+            port += 1
+        key = base64.b64encode(os.urandom(16)).decode()
+        SECRETS.add(key)
+        r.run("mkdir -p /usr/local/etc/xray", show=False)
+        r.put("/usr/local/etc/xray/config.json", relay_proxy_config(port, key), 0o644)
+        if r.run("/usr/local/bin/xray run -test -c /usr/local/etc/xray/config.json",
+                 check=False, show=False)[0] != 0:
+            warn("Xray на сервере 1 отклонил конфиг — маршрутизация РФ отключена.")
+            return
+        r.run("systemctl enable xray && systemctl restart xray", show=False)
+        r.run(f"ufw allow from {m.ip} to any port {port} proto tcp; "
+              f"ufw allow from {m.ip} to any port {port} proto udp; ufw reload", show=False)
+        if not wait_for(lambda: r.listening("tcp", port), 20):
+            warn("Прокси на сервере 1 не запустился — маршрутизация РФ отключена.")
+            return
+        if m.run(f"timeout 6 bash -c '</dev/tcp/{r.ip}/{port}'", check=False, show=False)[0] != 0:
+            warn(f"Сервер 2 не достучался до {r.ip}:{port}. Проверьте файрвол у провайдера сервера 1.")
+            return
+        good = None
+        for flat in (False, True):
+            ob = ru_outbound(r.ip, port, key, flat)
+            _, out = self.xray_probe(ob, "https://api.ipify.org")
+            if r.ip in out.split():
+                good = ob
+                break
+        if not good:
+            warn("Пробный запрос с сервера 2 через сервер 1 не вернул IP сервера 1 — маршрутизация РФ отключена.")
+            return
+        self.ru_ob, self.ru_port, self.ru_on = good, port, True
+        self.ru_geo = self.ru_geosites()
+        ok(f"Выход через сервер 1 работает (проверено: внешний IP = {r.ip}). "
+           f"Правил: домены {len(RU_DOMAINS)}" + (f", списки {', '.join(self.ru_geo)}" if self.ru_geo else "")
+           + ", geoip:ru")
+
+    # ── 9. пользователи ──
     def ask_users(self):
-        step(8, "Пользователи")
+        step(9, "Пользователи")
         n = int(ask("Сколько пользователей создать", "1", lambda v: v.isdigit() and 1 <= int(v) <= 100))
         names = []
         if confirm("Ввести имена вручную? (нет — сгенерировать)", False):
@@ -966,21 +1277,23 @@ class Deploy:
         d, f = self.domain, self.flag
         nm = lambda t: f"{f} {t}" if f else t
         sniff = {"enabled": False}
+        sniff_main = ({"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}
+                      if self.ru_on else sniff)
         ext = [{"forceTls": "tls", "dest": d, "port": 443, "remark": ""}]
 
-        def xhttp(remark, port, path):
+        def xhttp(remark, port, path, sn):
             return {"remark": remark, "enable": True, "listen": "127.0.0.1", "port": port, "protocol": "vless",
                     "settings": {"clients": self.users, "decryption": "none", "encryption": "none"},
                     "streamSettings": {"network": "xhttp", "xhttpSettings": {
                         "path": path, "host": d, "mode": "auto", "xPaddingBytes": "100-1000",
                         "scMaxBufferedPosts": 30, "scStreamUpServerSecs": "20-80"},
                         "security": "none", "externalProxy": ext},
-                    "sniffing": sniff}
+                    "sniffing": sn}
 
         priv, pub = self.reality_keys()
-        items = [xhttp(nm("XHTTP"), XHTTP_PORT, self.xpath)]
+        items = [xhttp(nm("XHTTP"), XHTTP_PORT, self.xpath, sniff_main)]
         if with_warp:
-            items.append(xhttp(nm("WARP"), WARP_PORT, self.wpath))
+            items.append(xhttp(nm("WARP"), WARP_PORT, self.wpath, sniff))
         items.append({
             "remark": nm("Hysteria2"), "enable": True, "listen": "", "port": 443, "protocol": "hysteria",
             "settings": {"clients": self.users, "version": 2},
@@ -996,7 +1309,7 @@ class Deploy:
                     "alpn": ["h3"],
                     "settings": {"echConfigList": "", "pinnedPeerCertSha256": [], "verifyPeerCertByName": ""}},
                 "finalmask": {"udp": [{"type": "salamander", "settings": {"password": rand_alnum(24)}}]}},
-            "sniffing": sniff})
+            "sniffing": sniff_main})
         items.append({
             "remark": nm("Reality"), "enable": True, "listen": "", "port": 443, "protocol": "vless",
             "settings": {"clients": self.users, "decryption": "none", "encryption": "none",
@@ -1009,17 +1322,31 @@ class Deploy:
                     "shortIds": [rand_hex(n) for n in (2, 4, 6, 8, 10, 12, 14, 16)], "mldsa65Seed": "",
                     "settings": {"publicKey": pub, "fingerprint": "chrome", "serverName": "",
                                  "spiderX": "/", "mldsa65Verify": ""}}},
-            "sniffing": sniff})
+            "sniffing": sniff_main})
         return items
 
+    def xray_fix(self):
+        self.main.run("systemctl restart x-ui", show=False)
+        time.sleep(6)
+        if self.main.listening("tcp", 443) or not (self.ru_on and self.ru_geo):
+            return
+        warn("Xray не стартует с geosite-списками — убираю их: останутся явные домены и geoip:ru.")
+        self.db_edit({"template": {"strip_geosite": "ru-relay"}})
+        self.ru_geo = []
+        time.sleep(6)
+
     def inbounds(self):
-        step(9, "Подключения (Reality, XHTTP, WARP, Hysteria2)")
+        step(10, "Подключения (Reality, XHTTP, WARP, Hysteria2)")
         self.flag = self.country_flag()
         ok(f"Флаг в названиях: {self.flag or 'не определён — только название типа'}")
         w = self.main.pycall(WARP_PY, {})
         if w.get("ok"):
-            self.warp_ob = w["outbound"]
-            ok("Аккаунт WARP зарегистрирован")
+            _, out = self.xray_probe(w["outbound"], "https://www.cloudflare.com/cdn-cgi/trace")
+            if re.search(r"warp=(on|plus)", out):
+                self.warp_ob = w["outbound"]
+                ok("WARP: аккаунт зарегистрирован, трафик через Cloudflare WARP проходит")
+            else:
+                warn("WARP зарегистрирован, но проверочный запрос через него не прошёл — профиль WARP пропущен.")
         else:
             warn(f"WARP не настроен ({w.get('error')}). Профиль WARP будет пропущен.")
         existing = (self.panel_api([{"op": "list"}])["results"][0].get("obj")) or []
@@ -1034,16 +1361,32 @@ class Deploy:
                 ok(f"Создан: {p['remark']}")
             else:
                 die(f"Не удалось создать «{p['remark']}»: {r.get('msg')}")
+        tpl = {"outbounds": [], "front": [], "back": []}
+        lst = self.panel_api([{"op": "list"}])["results"][0].get("obj") or []
+        warp_id = None
         if self.warp_ob:
-            lst = self.panel_api([{"op": "list"}])["results"][0].get("obj") or []
-            tag = next((i["tag"] for i in lst if i["port"] == WARP_PORT), f"in-{WARP_PORT}-tcp")
-            r = self.db_edit({"warp": {"outbound": self.warp_ob, "inbound_tag": tag}})
+            warp = next((i for i in lst if i["port"] == WARP_PORT), None)
+            warp_id = warp["id"] if warp else None
+            tag = warp["tag"] if warp else f"in-{WARP_PORT}-tcp"
+            tpl["outbounds"].append(self.warp_ob)
+            tpl["front"].append({"type": "field", "inboundTag": [tag], "outboundTag": "warp"})
+        if self.ru_on:
+            tpl["outbounds"].append(self.ru_ob)
+            tpl["back"] = ru_rules(self.ru_geo)
+            tpl["domain_strategy"] = "IPIfNonMatch"
+        if tpl["outbounds"]:
+            r = self.db_edit({"template": tpl})
             if r.get("ok"):
-                ok(f"WARP: выход «warp» и правило маршрутизации для {tag} добавлены")
+                ok("Шаблон Xray обновлён: " + ", ".join(o["tag"] for o in tpl["outbounds"]))
             else:
-                warn("Не удалось записать WARP в шаблон Xray: " + str(r.get("error")))
+                warn("Не удалось записать маршрутизацию в шаблон Xray: " + str(r.get("error")))
+                if self.warp_ob and warp_id:
+                    self.panel_api([{"op": "del", "id": warp_id}])
+                    warn("Профиль WARP удалён, чтобы он не работал в обход WARP.")
                 self.warp_ob = None
-        wait_for(lambda: self.main.listening("tcp", 443), 40)
+                self.ru_on = False
+        if not wait_for(lambda: self.main.listening("tcp", 443), 40):
+            self.xray_fix()
 
     # ── 10. проверки ──
     def chk(self, name, fn, fix=None):
@@ -1065,14 +1408,14 @@ class Deploy:
         return f"https://{self.domain}{self.spath}{u['subId']}"
 
     def verify(self):
-        step(10, "Проверка работоспособности")
+        step(11, "Проверка работоспособности")
         m, r = self.main, self.relay
         pp = self.panel["port"]
         restart = lambda: m.run("systemctl restart x-ui", show=False)
         self.chk("3x-ui запущен", lambda: (m.sh("systemctl is-active x-ui") == "active", ""), restart)
         need_tcp = [XHTTP_PORT, 443, SUB_PORT, NGINX_PORT] + ([WARP_PORT] if self.warp_ob else [])
         self.chk("Xray слушает нужные TCP-порты",
-                 lambda: (all(m.listening("tcp", p) for p in need_tcp), ""), restart)
+                 lambda: (all(m.listening("tcp", p) for p in need_tcp), ""), self.xray_fix)
         self.chk("Hysteria2 слушает UDP 443", lambda: (bool(m.listening("udp", 443)), ""), restart)
         self.chk("Панель доступна только локально",
                  lambda: (set(m.listening("tcp", pp)) <= {"127.0.0.1"} and bool(m.listening("tcp", pp)), ""),
@@ -1112,6 +1455,20 @@ class Deploy:
                 "реальный выход через WARP проверьте с телефона: IP должен быть Cloudflare"))
         self.chk("Продление сертификата (dry-run)", lambda: (
             m.run("certbot renew --dry-run", check=False, show=False, log_output=False)[0] == 0, ""))
+        self.chk("Сервер 2: часовой пояс UTC",
+                 lambda: (m.sh("timedatectl show -p Timezone --value") in ("UTC", "Etc/UTC"), ""),
+                 lambda: m.run("timedatectl set-timezone UTC", show=False))
+        if self.ru_on:
+            self.chk("Сервер 1: прокси для российского трафика запущен",
+                     lambda: (r.sh("systemctl is-active xray") == "active" and bool(r.listening("tcp", self.ru_port)), ""),
+                     lambda: r.run("systemctl restart xray", show=False))
+            self.chk("Сервер 2: правила маршрутизации РФ в конфиге Xray",
+                     lambda: ('"ru-relay"' in m.sh("cat /usr/local/x-ui/bin/config.json"), ""), restart)
+
+            def ru_exit():
+                _, out = self.xray_probe(self.ru_ob, "https://api.ipify.org")
+                return r.ip in out.split(), f"внешний IP при выходе через сервер 1: {out.split()[0] if out.split() else '—'}"
+            self.chk("Российский трафик выходит с IP сервера 1", ru_exit)
         self.verify_sub()
 
     def verify_sub(self):
@@ -1141,7 +1498,7 @@ class Deploy:
 
     # ── 11. сайт ──
     def site(self):
-        step(11, "Сайт на домене")
+        step(12, "Сайт на домене")
         if not confirm("Заменить сайт-заглушку своим сайтом?", False):
             ok("Остаётся стандартная заглушка")
             return
@@ -1157,7 +1514,7 @@ class Deploy:
 
     # ── 12. смена паролей ──
     def rotate(self):
-        step(12, "Смена паролей серверов")
+        step(13, "Смена паролей серверов")
         for s in (self.relay, self.main):
             pw = rand_alnum(24)
             SECRETS.add(pw)
@@ -1189,7 +1546,7 @@ class Deploy:
             f.write("\n".join(L) + "\n")
 
     def summary(self):
-        step(13, "Итог")
+        step(14, "Итог")
         bad = [c for c in self.checks if not c[0]]
         (ok if not bad else warn)(f"Проверок пройдено: {len(self.checks) - len(bad)} из {len(self.checks)}")
         for _, name, detail in bad:
@@ -1197,6 +1554,12 @@ class Deploy:
         say(f"\n{C['b']}Подписки пользователей{C['0']} (добавьте ссылку в Happ или INCY, формат «подписка по ссылке»):")
         for u in self.users:
             say(f"  {u['email']}:  {self.sub_url(u)}")
+        say(f"Часовой пояс сервера 2: UTC")
+        if self.ru_on:
+            say(f"Российский трафик (сервисы, банки, geoip:ru) выходит с IP сервера 1 ({self.relay.ip}), "
+                "остальной — с сервера 2.")
+        if self.reboot_local:
+            warn("Нужно перезагрузить сервер, на котором запущен скрипт: выполните reboot.")
         say(f"\nВсе данные доступа: {self.creds_path} (права 600, перенесите в менеджер паролей)")
         say(f"Лог установки: {LOG_PATH}")
 
@@ -1209,6 +1572,7 @@ class Deploy:
         self.relay_forward()
         self.cert_nginx()
         self.install_panel()
+        self.ru_routing()
         self.ask_users()
         self.inbounds()
         self.save_creds()
@@ -1221,8 +1585,10 @@ class Deploy:
 def main():
     ap = argparse.ArgumentParser(description="Развёртывание Self-Steal на двух серверах")
     ap.add_argument("--force", action="store_true", help="не проверять, что сервер 2 чистый")
+    ap.add_argument("--ru-routing", choices=("auto", "on", "off"), default="auto",
+                    help="российский трафик через сервер 1: auto — только если сервер 1 в РФ")
     args = ap.parse_args()
-    d = Deploy(force=args.force)
+    d = Deploy(force=args.force, ru=args.ru_routing)
     try:
         d.go()
     except CmdError as e:
