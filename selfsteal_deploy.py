@@ -17,7 +17,8 @@ selfsteal_deploy.py — развёртывание схемы Self-Steal «с н
 
 Профили для каждого пользователя: Reality, XHTTP, WARP, Hysteria2 — одной подпиской.
 Лог (без паролей): ~/selfsteal-setup.log. Данные доступа: ~/selfsteal-credentials-<домен>.txt (права 600).
-Ключи: --force (не проверять, что сервер 2 чистый), --ru-routing auto|on|off.
+Ключи: --force (не проверять, что сервер 2 чистый), --ru-routing auto|on|off,
+--resume (продолжить после сбоя с шага «Пользователи»).
 """
 import os
 import sys
@@ -114,10 +115,15 @@ PANEL_PY = r'''
 import json, re, sys, http.cookiejar, urllib.request, urllib.parse, urllib.error
 args = json.load(open(sys.argv[1]))
 base = args["base"].rstrip("/")
+origin = re.match(r"https?://[^/]+", base).group(0)
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 state = {"csrf": ""}
+HDR = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) selfsteal", "Accept": "application/json, text/plain, */*",
+       "X-Requested-With": "XMLHttpRequest", "Origin": origin, "Referer": base + "/"}
+META = re.compile(r'<meta name="csrf-token"[^>]*content="([^"]+)"')
 def req(method, path, data=None, ctype=None):
-    h = {"X-CSRF-Token": state["csrf"]}
+    h = dict(HDR)
+    h["X-CSRF-Token"] = state["csrf"]
     if ctype:
         h["Content-Type"] = ctype
     r = urllib.request.Request(base + path, data=data, method=method, headers=h)
@@ -128,33 +134,66 @@ def req(method, path, data=None, ctype=None):
         return e.code, e.read().decode(errors="replace")
     except Exception as e:
         return 0, str(e)
-def jl(st, body):
+def res_of(st, body):
     try:
-        return json.loads(body)
+        d = json.loads(body)
+        if isinstance(d, dict):
+            return d
     except Exception:
-        return {"success": False, "msg": "HTTP %s, ответ не JSON" % st}
+        pass
+    return {"success": False, "http": st, "msg": "HTTP %s, ответ не JSON: %s" % (st, body[:160].replace("\n", " "))}
 def out(o):
     print("@@RESULT@@" + json.dumps(o))
     sys.exit(0)
-st, body = req("GET", "/")
-m = re.search(r'<meta name="csrf-token"[^>]*content="([^"]+)"', body)
-if not m:
-    out({"ok": False, "error": "no_csrf", "http": st})
-state["csrf"] = m.group(1)
+def grab(path):
+    st, body = req("GET", path)
+    m = META.search(body)
+    return m.group(1) if m else None
+def post(path, obj):
+    data = json.dumps(obj).encode()
+    st, body = req("POST", path, data, "application/json")
+    if st in (401, 403, 419):
+        tok = grab("/panel/") or grab("/")
+        if tok and tok != state["csrf"]:
+            state["csrf"] = tok
+            st, body = req("POST", path, data, "application/json")
+    return res_of(st, body)
+tok = grab("/")
+if not tok:
+    out({"ok": False, "error": "no_csrf"})
+state["csrf"] = tok
 st, body = req("POST", "/login", urllib.parse.urlencode({"username": args["user"], "password": args["pass"]}).encode(), "application/x-www-form-urlencoded")
-if not jl(st, body).get("success"):
+if not res_of(st, body).get("success"):
     out({"ok": False, "error": "login_failed", "http": st})
 results = []
 for o in args["ops"]:
     if o["op"] == "list":
         st, body = req("GET", "/panel/api/inbounds/list")
+        results.append(res_of(st, body))
     elif o["op"] == "add":
-        st, body = req("POST", "/panel/api/inbounds/add", json.dumps(o["payload"]).encode(), "application/json")
+        last = {"success": False, "msg": "нет payload"}
+        for i, pl in enumerate(o.get("payloads") or [o.get("payload")]):
+            last = post("/panel/api/inbounds/add", pl)
+            if last.get("success"):
+                last["used"] = i
+                break
+        if not last.get("success"):
+            probe = {"remark": "ss-probe", "enable": True, "listen": "127.0.0.1", "port": 29999, "protocol": "vless",
+                     "settings": {"clients": [], "decryption": "none", "encryption": "none"},
+                     "streamSettings": {"network": "tcp", "security": "none"}, "sniffing": {"enabled": False}}
+            pr = post("/panel/api/inbounds/add", probe)
+            if pr.get("success"):
+                try:
+                    req("POST", "/panel/api/inbounds/del/%d" % pr["obj"]["id"])
+                except Exception:
+                    pass
+                last["diag"] = "минимальный тестовый инбаунд создаётся нормально: панель отвергает именно наш payload"
+            else:
+                last["diag"] = "минимальный тестовый инбаунд тоже не создаётся (%s): проблема в сессии/CSRF/доступе, а не в payload" % pr.get("msg")
+        results.append(last)
     elif o["op"] == "del":
         st, body = req("POST", "/panel/api/inbounds/del/%d" % o["id"])
-    else:
-        continue
-    results.append(jl(st, body))
+        results.append(res_of(st, body))
 out({"ok": True, "results": results})
 '''
 
@@ -814,9 +853,14 @@ def wait_for(fn, timeout=60, interval=3):
 
 # ───────────────────────── основной сценарий ─────────────────────────
 
+STATE_KEYS = ("domain", "email", "entry_ip", "xpath", "wpath", "spath", "panel",
+              "ru_on", "ru_ob", "ru_port", "ru_geo")
+
+
 class Deploy:
-    def __init__(self, force=False, ru="auto"):
+    def __init__(self, force=False, ru="auto", resume=False):
         self.force = force
+        self.resume = resume
         self.args_ru = ru
         self.ru_on = False
         self.ru_ob = None
@@ -835,6 +879,31 @@ class Deploy:
         self.checks = []
         self.new_pw = {}
         self.creds_path = ""
+
+    # ── состояние для --resume ──
+    def state_path(self):
+        return os.path.expanduser(f"~/.selfsteal-state-{self.domain}.json")
+
+    def save_state(self):
+        fd = os.open(self.state_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({k: getattr(self, k) for k in STATE_KEYS}, f, ensure_ascii=False)
+
+    def intro_resume(self):
+        say(f"{C['b']}Продолжение установки (--resume){C['0']}: шаги 1–8 уже выполнены и пропускаются.")
+        if not sys.stdin.isatty():
+            die("Запустите скрипт в обычном терминале (нужен ввод с клавиатуры).")
+        self.domain = ask("Домен, с которым запускали установку", check=lambda v: re.fullmatch(
+            r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", v.lower()) is not None).lower()
+        if not os.path.exists(self.state_path()):
+            die(f"Не найден файл состояния {self.state_path()}: установка до этого места не доходила. "
+                "Запустите скрипт без --resume.")
+        data = json.load(open(self.state_path()))
+        for k in STATE_KEYS:
+            setattr(self, k, data.get(k, getattr(self, k, None)))
+        SECRETS.add((self.panel or {}).get("pass", ""))
+        self.creds_path = os.path.expanduser(f"~/selfsteal-credentials-{self.domain}.txt")
+        self.force = True
 
     # ── 0. вступление, домен, DNS ──
     def intro(self):
@@ -1335,6 +1404,30 @@ class Deploy:
         self.ru_geo = []
         time.sleep(6)
 
+    @staticmethod
+    def variants(p):
+        """Запасные варианты payload: без externalProxy и/или без не-ASCII символов в названии."""
+        def copy(x):
+            return json.loads(json.dumps(x))
+
+        def noext(x):
+            y = copy(x)
+            y["streamSettings"].pop("externalProxy", None)
+            return y
+
+        def ascii_(x):
+            y = copy(x)
+            y["remark"] = re.sub(r"[^\x00-\x7f]", "", y["remark"]).strip() or "inbound"
+            return y
+        v = [p]
+        if "externalProxy" in p["streamSettings"]:
+            v.append(noext(p))
+        if any(ord(c) > 127 for c in p["remark"]):
+            v.append(ascii_(p))
+            if "externalProxy" in p["streamSettings"]:
+                v.append(ascii_(noext(p)))
+        return v
+
     def inbounds(self):
         step(10, "Подключения (Reality, XHTTP, WARP, Hysteria2)")
         self.flag = self.country_flag()
@@ -1350,17 +1443,34 @@ class Deploy:
         else:
             warn(f"WARP не настроен ({w.get('error')}). Профиль WARP будет пропущен.")
         existing = (self.panel_api([{"op": "list"}])["results"][0].get("obj")) or []
-        if any(i.get("port") in (443, XHTTP_PORT, WARP_PORT) for i in existing):
-            die("В панели уже есть инбаунды на портах 443/2024/2025. Нужна чистая панель.")
+        conflict = [i for i in existing if i.get("port") in (443, XHTTP_PORT, WARP_PORT)]
+        if conflict:
+            names = ", ".join(i.get("remark", "?") for i in conflict)
+            if self.resume and confirm(f"В панели есть инбаунды от прошлой попытки ({names}). Удалить и создать заново?", True):
+                self.panel_api([{"op": "del", "id": i["id"]} for i in conflict])
+            else:
+                die("В панели уже есть инбаунды на портах 443/2024/2025. Нужна чистая панель.")
         items = self.build_inbounds(self.warp_ob is not None)
-        res = self.panel_api([{"op": "add", "payload": p} for p in items])
+        vs = [self.variants(p) for p in items]
+        res = self.panel_api([{"op": "add", "payloads": v} for v in vs])
         if not res.get("ok"):
             die("Панель не приняла запрос: " + str(res.get("error")))
-        for p, r in zip(items, res["results"]):
+        for p, v, r in zip(items, vs, res["results"]):
             if r.get("success"):
-                ok(f"Создан: {p['remark']}")
+                used = r.get("used", 0)
+                ok(f"Создан: {v[used]['remark']}")
+                if used:
+                    why = []
+                    if "externalProxy" in p["streamSettings"] and "externalProxy" not in v[used]["streamSettings"]:
+                        why.append("без externalProxy: внешний адрес для ссылок задайте в разделе «Хосты»")
+                    if v[used]["remark"] != p["remark"]:
+                        why.append("название без флага/эмодзи")
+                    warn("Использован запасной вариант: " + "; ".join(why))
             else:
-                die(f"Не удалось создать «{p['remark']}»: {r.get('msg')}")
+                log("  ошибка создания: " + json.dumps(r, ensure_ascii=False))
+                die(f"Не удалось создать «{p['remark']}»: {r.get('msg')}\n  Диагностика: "
+                    f"{r.get('diag', '—')}\n  Панель сервера 2: journalctl -u x-ui --no-pager -n 40 | grep -iE 'csrf|403|forbidden'\n"
+                    "  Продолжить с этого места можно командой: python3 selfsteal_deploy.py --resume")
         tpl = {"outbounds": [], "front": [], "back": []}
         lst = self.panel_api([{"op": "list"}])["results"][0].get("obj") or []
         warp_id = None
@@ -1563,16 +1673,7 @@ class Deploy:
         say(f"\nВсе данные доступа: {self.creds_path} (права 600, перенесите в менеджер паролей)")
         say(f"Лог установки: {LOG_PATH}")
 
-    def go(self):
-        self.intro()
-        self.dns()
-        self.connect()
-        self.update()
-        self.base()
-        self.relay_forward()
-        self.cert_nginx()
-        self.install_panel()
-        self.ru_routing()
+    def tail(self):
         self.ask_users()
         self.inbounds()
         self.save_creds()
@@ -1581,14 +1682,35 @@ class Deploy:
         self.rotate()
         self.summary()
 
+    def go(self):
+        if self.resume:
+            self.intro_resume()
+            self.connect()
+            self.tail()
+            return
+        self.intro()
+        self.dns()
+        self.connect()
+        self.update()
+        self.base()
+        self.relay_forward()
+        self.cert_nginx()
+        self.install_panel()
+        self.save_state()
+        self.ru_routing()
+        self.save_state()
+        self.tail()
+
 
 def main():
     ap = argparse.ArgumentParser(description="Развёртывание Self-Steal на двух серверах")
     ap.add_argument("--force", action="store_true", help="не проверять, что сервер 2 чистый")
     ap.add_argument("--ru-routing", choices=("auto", "on", "off"), default="auto",
                     help="российский трафик через сервер 1: auto — только если сервер 1 в РФ")
+    ap.add_argument("--resume", action="store_true",
+                    help="продолжить после сбоя с шага «Пользователи» (панель уже установлена)")
     args = ap.parse_args()
-    d = Deploy(force=args.force, ru=args.ru_routing)
+    d = Deploy(force=args.force, ru=args.ru_routing, resume=args.resume)
     try:
         d.go()
     except CmdError as e:
